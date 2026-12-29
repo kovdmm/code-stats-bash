@@ -1,4 +1,4 @@
-# shellcheck shell=bash disable=SC2317
+# shellcheck shell=bash disable=SC2317,SC2329
 # Refer https://gitlab.com/code-stats/code-stats-bash
 
 _codestats_version="0.0.1"
@@ -8,15 +8,13 @@ declare -g -i _codestats_pulse_time=${EPOCHSECONDS}
 
 # Because each `curl` call is forked into a subshell to keep the interactive
 # shell responsive, the consecutive error count cannot be updated in a
-# variable. So we use a temp file, one error per line.
-_codestats_consecutive_errors=$(mktemp)
+# variable. So we use a temp file, one error per line (created in init).
+_codestats_consecutive_errors=
 
 # Logging: write to file if CODESTATS_LOG_FILE is set and exists
 _codestats_log()
 {
     if [[ -w ${CODESTATS_LOG_FILE} ]]; then
-        # EPOCHSECONDS is an integer, so disable globbing/splitting warning
-        # shellcheck disable=SC2086
         echo "$(\date +%FT%T%:z) ($$) $*" >> "${CODESTATS_LOG_FILE}"
     fi
 }
@@ -25,10 +23,11 @@ _codestats_log()
 _codestats_send_pulse()
 {
     # Check that error count hasn't been exceeded
-    local -i error_count=0
+    local -a errors=()
     if [[ -r ${_codestats_consecutive_errors} ]]; then
-        error_count=$(wc -l < "${_codestats_consecutive_errors}")
+        mapfile -t errors < "${_codestats_consecutive_errors}"
     fi
+    local -i error_count=${#errors[@]}
     if ((error_count > 4)); then
         _codestats_log "Received too many consecutive errors! Stopping..."
         _codestats_stop "Received ${error_count} consecutive errors when trying to save XP."
@@ -37,27 +36,29 @@ _codestats_send_pulse()
 
     # If there's accumulated XP, send it
     if ((_codestats_xp > 0)); then
-        local url
-        url="$(_codestats_pulse_url)"
+        local url="${CODESTATS_API_URL:-https://codestats.net}/api/my/pulses"
 
         _codestats_log "Sending pulse (${_codestats_xp} xp) to ${url}"
 
         local payload
-        payload=$(_codestats_payload ${_codestats_xp})
+        payload=$(_codestats_payload "${_codestats_xp}")
 
         # sub shell to disable job finish message
         # [1]+  Done                    \curl XXX
+        # The API key is read from stdin (`--header @-`), so that it does not
+        # show up in the process list.
         (\curl \
             --max-time 5 \
             --header "Content-Type: application/json" \
-            --header "X-API-Token: ${CODESTATS_API_KEY}" \
+            --header @- \
             --user-agent "code-stats-bash/${_codestats_version}" \
             --data "${payload}" \
             --request POST \
             --silent \
             --output /dev/null \
             --write-out "%{http_code}" \
-            "${url}" |
+            "${url}" \
+            <<< "X-API-Token: ${CODESTATS_API_KEY}" |
             _codestats_handle_response_status \
                 &> /dev/null &)
 
@@ -69,7 +70,7 @@ _codestats_send_pulse()
 _codestats_handle_response_status()
 {
     local _status
-    _status=$(\cat -)
+    read -r _status
     case ${_status} in
     000)
         _codestats_log "Network error!"
@@ -78,7 +79,7 @@ _codestats_handle_response_status()
     200 | 201)
         _codestats_log "Success (${_status})!"
         # clear error count
-        echo -n > "${_codestats_consecutive_errors}"
+        : > "${_codestats_consecutive_errors}"
         ;;
     3*)
         _codestats_log "Unexpected redirect ${_status}!"
@@ -98,19 +99,13 @@ _codestats_handle_response_status()
     esac
 }
 
-_codestats_pulse_url()
-{
-    echo "${CODESTATS_API_URL:-https://codestats.net}/api/my/pulses"
-}
-
 # Create API payload
 _codestats_payload()
 {
-    # shellcheck disable=SC2086
     cat << EOF
 {
     "coded_at": "$(\date +%FT%T%:z)",
-    "xps": [{"language": "Terminal (Bash)", "xp": $1}]
+    "xps": [{"language": "Terminal (Bash)", "xp": ${1}}]
 }
 EOF
 }
@@ -137,6 +132,8 @@ _codestats_exit()
 _codestats_init()
 {
     _codestats_log "Initializing code-stats-bash@${_codestats_version}..."
+
+    _codestats_consecutive_errors=$(mktemp)
 
     PROMPT_COMMAND="_codestats_poll; $PROMPT_COMMAND"
 
