@@ -106,8 +106,9 @@ _codestats_request()
 # XP of a send that did not arrive: the shell takes it back on the next pulse
 _codestats_give_back()
 {
-    local file="${_codestats_dir}/back.${BASHPID}"
-    echo "$1" > "${file}.tmp" && mv "${file}.tmp" "${file}"
+    # write under a name the shell does not look at, then rename atomically
+    local file="${_codestats_dir}/tmp.${BASHPID}"
+    echo "$1" > "${file}" && mv "${file}" "${_codestats_dir}/back.${BASHPID}"
 }
 
 # Error handling based on HTTP status ($1), curl exit code ($2) and XP ($3)
